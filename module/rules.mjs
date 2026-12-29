@@ -62,8 +62,9 @@ export async function onConditionGained(actor, id) {
 
 /** Start of an actor's turn: Bleeding, Burning, Adrenaline regain, Back From the Dead, timed conditions. */
 export async function startTurn(actor) {
-  if (!actor || actor.statuses.has("dead")) return;
+  if (!actor) return;
   const s = actor.system, t = s.traits ?? {};
+  if (actor.statuses.has("dead") && !t.reviving) return;
   const lines = [], update = {};
   let buttons = "";
 
@@ -72,6 +73,7 @@ export async function startTurn(actor) {
     await showRoll(r, actor, `${actor.name}: Back From the Dead`, `It gets back up with ${r.total} Toughness.`, { gmOnly: actor.type !== "character" });
     update["system.toughness.value"] = Math.min(s.toughness.max, s.toughness.value + r.total);
     update["system.traits.reviving"] = false;
+    await removeCondition(actor, "dead");                  // it was only playing dead
     lines.push(`<b>Back From the Dead:</b> it gets back up with ${r.total} Toughness.`);
   }
 
@@ -134,6 +136,17 @@ export async function manualTurn(actor) {
 }
 
 export class InkCombat extends Combat {
+  /**
+   * "Skip defeated" must not skip a zombie that is about to rise. The flag is only up while Foundry picks the
+   * next turn (before its first await), so the tracker still draws the zombie as defeated for everyone.
+   */
+  #pickTurn(pick) {
+    this.pickingTurn = true;
+    try { return pick(); } finally { this.pickingTurn = false; }
+  }
+  async nextTurn() { return this.#pickTurn(() => super.nextTurn()); }
+  async nextRound() { return this.#pickTurn(() => super.nextRound()); }
+
   async _onStartTurn(combatant, context) {
     await super._onStartTurn?.(combatant, context);
     await startTurn(combatant.actor);
@@ -149,6 +162,12 @@ export class InkCombat extends Combat {
 }
 
 export class InkCombatant extends Combatant {
+  /** A zombie playing dead looks defeated, but still gets its next turn (see InkCombat). */
+  get isDefeated() {
+    if (this.combat?.pickingTurn && this.actor?.system.traits?.reviving) return false;
+    return super.isDefeated;
+  }
+
   /** Injured survivors and Shamblers always act last. */
   _getInitiativeFormula() {
     return actsLast(this.actor) ? "0" : super._getInitiativeFormula();

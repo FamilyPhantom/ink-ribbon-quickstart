@@ -35,6 +35,12 @@ const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(
 export const ingredientText = inputs =>
   Object.entries(inputs).map(([k, n]) => `${SUPPLIES[k] ?? k}${n > 1 ? ` &times;${n}` : ""}`).join(" + ");
 
+/** What a survivor can always buy with extra successes instead of damage (rules p.20). */
+const EXTRA_SPENDS = {
+  bank: { cost: 2, label: "Bank a die", done: "banked a die for a later Test." },
+  stress: { cost: 3, label: "Stress -1d3", done: "Stress reduced by 1d3." }
+};
+
 export class InkActor extends Actor {
 
   /* -------------------------------------------- */
@@ -270,9 +276,8 @@ export class InkActor extends Actor {
         const item = this.items.get(f.itemId) ?? new CONFIG.Item.documentClass(f.itemData, { parent: this });
         const target = f.target ? fromUuidSync(f.target) : null;
         const prof = this.weaponProfile(item);
-        const add = f.noExtraDamage ? 0 : extras;                // thrown explosives: no extra damage
-        return this.#damageCard(item, prof.damage + add, add, {
-          target, headshot: f.headshot, weak: f.weak, explosive: f.explosive, prof, notes: ["Hit on the Adrenaline re-roll."]
+        return this.#damageCard(item, extras, {
+          target, noExtraDamage: f.noExtraDamage, headshot: f.headshot, weak: f.weak, explosive: f.explosive, prof, notes: ["Hit on the Adrenaline re-roll."]
         });
       }
       case "escape":
@@ -543,7 +548,7 @@ export class InkActor extends Actor {
     // Thrown explosives (grenade, pipe bomb, Molotov, smoke bomb): extra successes can't add damage (rules p.31).
     const noExtraDamage = isWeapon && w.category === "thrown";
     if (successes && noExtraDamage && extras) notes.push(`Thrown explosive: the ${extras} extra success(es) can't add damage (they can still bank a die or relieve Stress).`);
-    if (successes) await this.#damageCard(item, prof.damage + (noExtraDamage ? 0 : extras), noExtraDamage ? 0 : extras, { target, notes, headshot, weak, explosive, prof });
+    if (successes) await this.#damageCard(item, extras, { target, notes, headshot, weak, explosive, noExtraDamage, prof });
     else if (notes.length) await chat(this, `<div class="ir-card"><h3>${item.name}: miss</h3>${notes.map(n => `<p>${n}</p>`).join("")}</div>`);
     if (brittleRoll) await showRoll(brittleRoll, this, `${item.name}: Brittle check`,
       `1d6 = ${brittleRoll.total} vs Horror ${getHorror()}: ${breaks ? `<b class="failure">it breaks!</b> +1 Stress.` : "it holds."}`);
@@ -551,35 +556,93 @@ export class InkActor extends Actor {
     if (breaks || (isWeapon && w.singleUse)) await item.delete();
   }
 
-  /** Chat card for a hit: damage button plus any on-hit conditions and splash damage. */
-  async #damageCard(item, base, extras, { target, notes = [], headshot = false, weak = false, explosive = false, prof = this.weaponProfile(item) }) {
+  /**
+   * Chat card for a hit: damage button plus any on-hit conditions and splash damage.
+   * Extra successes add damage by default. A survivor can spend them on the card instead (rules p.20), so
+   * everything needed to redraw it is stored in the message flag `hit`.
+   */
+  async #damageCard(item, extras, { target, notes = [], headshot = false, weak = false, explosive = false, noExtraDamage = false, prof = this.weaponProfile(item) }) {
     const w = item.system;
     const isWeapon = item.type === "weapon";
-    const inferior = isWeapon && prof.has("Inferior");
-    const dmg = headshot ? base * 2 : base;
-    const mode = inferior ? "inferior" : "normal";
     const flags = {};
     if (headshot) flags.headshot = 1;
     if (weak) flags.weak = 1;
     if (item.type === "attack" && w.lethal) flags.lethal = 1;
-
-    let buttons = damageButton(`Apply ${dmg} damage`, dmg, mode, flags);
-    if (explosive) buttons += damageButton(`${Math.floor(prof.damage / 2)} to rest of Zone`, Math.floor(prof.damage / 2), mode, { label: "Explosive" });
-    if (isWeapon && prof.has("Spray")) buttons += damageButton(`Spray: ${Math.floor(dmg / 2)} to Adjacent`, Math.floor(dmg / 2), mode, { label: "Spray" });
     const conds = item.type === "attack" ? w.conditions.split(",").map(c => c.trim()).filter(Boolean) : [];
     if (isWeapon && prof.has("Blaze")) conds.push("burning");
-    for (const c of conds) buttons += conditionButton(c, `+ ${c[0].toUpperCase()}${c.slice(1)}`);
 
-    const math = [`${base - extras} base`, extras ? `+ ${extras} extra` : "", headshot ? "&times;2 headshot" : "", inferior ? "&bull; Inferior: target Armour doubled" : ""];
     if (headshot) notes.push("Headshot: a hit that drops it to 0 Toughness kills it outright.");
     if (weak) notes.push(`Hits the ${target?.actor?.system.weak?.label ?? "weak point"}.`);
     if (flags.lethal) notes.push("If this would make the target Dying, they die instantly.");
     if (item.type === "attack" && w.description) notes.push(`<i>${w.description}</i>`);
-    await chat(this, `<div class="ir-card"><h3>${item.name}: ${dmg} damage</h3>
+
+    const hit = {
+      actorUuid: this.uuid, name: item.name, damage: prof.damage, extras, noExtraDamage, headshot, explosive,
+      inferior: isWeapon && prof.has("Inferior"), spray: isWeapon && prof.has("Spray"),
+      flags, conds, notes, canSpend: this.type === "character", spent: [], applied: false
+    };
+    await chat(this, InkActor.#hitCard(hit), { flags: { [SYS]: { hit } } });
+  }
+
+  /** HTML of a hit card. hit.extras = extra successes not spent on something else yet. */
+  static #hitCard(hit) {
+    const { damage, extras, headshot, inferior, flags, conds } = hit;
+    const add = hit.noExtraDamage ? 0 : extras;                // thrown explosives: no extra damage (rules p.31)
+    const dmg = (damage + add) * (headshot ? 2 : 1);
+    const mode = inferior ? "inferior" : "normal";
+
+    let buttons = damageButton(`Apply ${dmg} damage`, dmg, mode, flags);
+    if (hit.explosive) buttons += damageButton(`${Math.floor(damage / 2)} to rest of Zone`, Math.floor(damage / 2), mode, { label: "Explosive" });
+    if (hit.spray) buttons += damageButton(`Spray: ${Math.floor(dmg / 2)} to Adjacent`, Math.floor(dmg / 2), mode, { label: "Spray" });
+    for (const c of conds) buttons += conditionButton(c, `+ ${c[0].toUpperCase()}${c.slice(1)}`);
+
+    let spend = "";
+    if (hit.canSpend && !hit.applied) {
+      const cost = n => add ? `, -${n * (headshot ? 2 : 1)} damage` : "";
+      for (const [id, o] of Object.entries(EXTRA_SPENDS)) {
+        if (extras >= o.cost) spend += `<button type="button" data-ir-spend="${id}">${o.label} (${o.cost} extra${cost(o.cost)})</button>`;
+      }
+      if (spend) spend = `<div class="ir-spend"><p class="hint">Extra successes left: ${extras}. Spend before damage is applied:</p><div class="ir-buttons">${spend}</div></div>`;
+    }
+
+    const math = [`${damage} base`, add ? `+ ${add} extra` : "", headshot ? "&times;2 headshot" : "", inferior ? "&bull; Inferior: target Armour doubled" : ""];
+    return `<div class="ir-card"><h3>${hit.name}: ${dmg} damage</h3>
       <div class="ir-math">${math.filter(Boolean).join(" ")}</div>
-      ${notes.map(n => `<p>${n}</p>`).join("")}
+      ${[...hit.notes, ...hit.spent].map(n => `<p>${n}</p>`).join("")}
+      ${spend}
       <div class="ir-buttons">${buttons}</div>
-      <p class="hint">GM: select the token(s), then click.${conds.length ? " Condition buttons are optional (read the attack text)." : ""}</p></div>`);
+      <p class="hint">GM: select the token(s), then click.${conds.length ? " Condition buttons are optional (read the attack text)." : ""}</p></div>`;
+  }
+
+  /** Can this user spend the extra successes on a hit card? (They must be able to edit both the message and the survivor.) */
+  static canSpendExtras(message) {
+    const hit = message.getFlag(SYS, "hit");
+    return !!hit && !hit.applied && message.isOwner && !!fromUuidSync(hit.actorUuid)?.isOwner;
+  }
+
+  /** Spend extra successes from a hit card on something other than damage (rules p.20). */
+  static async spendExtras(message, id) {
+    const option = EXTRA_SPENDS[id];
+    if (!option || !InkActor.canSpendExtras(message)) return;
+    const hit = foundry.utils.deepClone(message.getFlag(SYS, "hit"));
+    if (hit.extras < option.cost) return;
+    const actor = fromUuidSync(hit.actorUuid);
+    if (id === "bank" && actor.system.bankedDie) return ui.notifications.warn(`${actor.name} already has a banked die (max 1).`);
+    if (id === "stress" && !actor.system.stress.value) return ui.notifications.warn(`${actor.name} has no Stress to reduce.`);
+
+    hit.extras -= option.cost;
+    hit.spent.push(`<b>${option.cost} extra successes spent:</b> ${option.done}`);
+    await message.update({ content: InkActor.#hitCard(hit), [`flags.${SYS}.hit`]: hit });
+    if (id === "bank") await actor.update({ "system.bankedDie": true });
+    else await actor.relieveStress("1d3", "3 extra successes");
+  }
+
+  /** Damage from a hit card was applied: its extra successes can't be spent any more. */
+  static async lockExtras(message) {
+    const hit = foundry.utils.deepClone(message.getFlag(SYS, "hit") ?? null);
+    if (!hit || hit.applied || !message.isOwner) return;
+    hit.applied = true;
+    await message.update({ content: InkActor.#hitCard(hit), [`flags.${SYS}.hit`]: hit });
   }
 
   /**
@@ -728,7 +791,7 @@ export class InkActor extends Actor {
       if (r.total <= getHorror()) {
         defeated = false;
         update["system.traits.reviving"] = true;
-        notes.push(`<b>Back From the Dead:</b> rolled ${r.total} &le; Horror ${getHorror()}. It isn't dead: it regains 1d3 Toughness at the start of its next turn.`);
+        notes.push(`<b>Back From the Dead:</b> rolled ${r.total} &le; Horror ${getHorror()}. It isn't dead: it regains 1d3 Toughness at the start of its next turn. (It shows the skull until then, so players can't tell.)`);
       } else notes.push(`Back From the Dead: rolled ${r.total} &gt; Horror ${getHorror()}. It stays down.`);
     }
     // Violent Mutation: the first time it takes damage but isn't killed.
@@ -741,9 +804,15 @@ export class InkActor extends Actor {
       notes.push(`Violent Mutation check: rolled ${r.total} vs Horror ${getHorror()}${mutateNow ? ". <b>It mutates!</b>" : ": no change."}`);
     }
 
-    if (defeated) notes.push(`<b class="failure">Defeated.</b>`);
+    // A zombie that will rise gets the same skull as a dead one: no skull would give it away to the players.
+    // startTurn() takes it off again. Hitting it while it's down finishes it.
+    const playingDead = !!update["system.traits.reviving"] && !mutateNow;
+    if (defeated) {
+      notes.push(`<b class="failure">Defeated.</b>`);
+      if (t.reviving) update["system.traits.reviving"] = false;
+    }
     await this.update(update);
-    if (defeated) await addCondition(this, "dead");
+    if (defeated || playingDead) await addCondition(this, "dead");
     await chat(this, `<div class="ir-card"><h3>${title}</h3>${notes.map(n => `<p>${n}</p>`).join("")}</div>`,
       { whisper: game.users.filter(u => u.isGM).map(u => u.id) });
     if (weak && !defeated) await hitWeakPoint(this, dmg);

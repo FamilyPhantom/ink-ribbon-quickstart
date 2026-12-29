@@ -128,11 +128,23 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
     btn.addEventListener("click", async ev => {
       ev.preventDefault();
       const d = btn.dataset;
-      for (const t of selected()) {
+      const tokens = selected();
+      if (tokens.length) await InkActor.lockExtras(message);   // extra successes went into the damage
+      for (const t of tokens) {
         await t.actor.applyDamage(Number(d.irDamage), d.irMode, {
           headshot: !!d.irHeadshot, lethal: !!d.irLethal, weak: !!d.irWeak, label: d.irLabel ?? ""
         });
       }
+    });
+  }
+  // Spend extra successes on something other than damage: only the attacker's player and the GM see these.
+  if (!InkActor.canSpendExtras(message)) html.querySelectorAll(".ir-spend").forEach(el => el.remove());
+  for (const btn of html.querySelectorAll("[data-ir-spend]")) {
+    btn.addEventListener("click", async ev => {
+      ev.preventDefault();
+      if (btn.disabled) return;
+      btn.disabled = true;                                   // no double spending on a double click
+      try { await InkActor.spendExtras(message, btn.dataset.irSpend); } finally { btn.disabled = false; }
     });
   }
   for (const btn of html.querySelectorAll("[data-ir-condition]")) {
